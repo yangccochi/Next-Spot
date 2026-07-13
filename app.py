@@ -67,6 +67,7 @@ DEFAULT_HF_TOKEN = (
     or get_secret("HF_TOKEN")
     or get_secret("HUGGINGFACE_API_KEY")
 )
+DEFAULT_HF_MODEL = get_secret("HF_MODEL", "black-forest-labs/FLUX.1-schnell")
 
 SEOUL_GU_LIST = [
     "강남구", "강동구", "강북구", "강서구", "관악구", "광진구", "구로구", "금천구", "노원구", "도봉구",
@@ -515,22 +516,22 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
             continue
 
         filtered = filter_dataframe_by_keywords(df, keywords)
-        business_filtered = filter_dataframe_by_business(filtered if not filtered.empty else df, business_type)
+        business_filtered = filter_dataframe_by_business(filtered, business_type) if not filtered.empty else pd.DataFrame()
 
-        matched_df = filtered if not filtered.empty else df
+        # 보안·정확성 원칙: 지역이 매칭되지 않으면 전체 파일을 분석에 사용하지 않는다.
         all_raw_frames.append(df)
-        all_filtered_frames.append(matched_df)
+        if not filtered.empty:
+            all_filtered_frames.append(filtered)
 
         file_entries.append({
             "file_name": Path(file_path_text).name,
-            "file_path": file_path_text,
             "rows": len(df),
             "cols": len(df.columns),
             "matched_rows": len(filtered),
             "business_rows": len(business_filtered),
             "columns": list(df.columns),
             "raw_df": df,
-            "filtered_df": matched_df,
+            "filtered_df": filtered,
         })
 
     # 2) 화면에서 직접 업로드한 파일 처리
@@ -546,20 +547,19 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
                     continue
                 df = clean_dataframe(df)
                 filtered = filter_dataframe_by_keywords(df, keywords)
-                business_filtered = filter_dataframe_by_business(filtered if not filtered.empty else df, business_type)
-                matched_df = filtered if not filtered.empty else df
+                business_filtered = filter_dataframe_by_business(filtered, business_type) if not filtered.empty else pd.DataFrame()
                 all_raw_frames.append(df)
-                all_filtered_frames.append(matched_df)
+                if not filtered.empty:
+                    all_filtered_frames.append(filtered)
                 file_entries.append({
                     "file_name": upload.name,
-                    "file_path": "uploaded_file",
                     "rows": len(df),
                     "cols": len(df.columns),
                     "matched_rows": len(filtered),
                     "business_rows": len(business_filtered),
                     "columns": list(df.columns),
                     "raw_df": df,
-                    "filtered_df": matched_df,
+                    "filtered_df": filtered,
                 })
             except Exception as err:
                 errors.append(f"{upload.name}: {err}")
@@ -587,8 +587,8 @@ def summarize_market_dataset(dataset: dict[str, Any], business_type: str, expect
     df = dataset.get("filtered_combined", pd.DataFrame())
     raw_df = dataset.get("raw_combined", pd.DataFrame())
 
-    if df.empty and not raw_df.empty:
-        df = raw_df
+    # 지역 필터 결과가 없을 때 전체 원본 데이터로 대체하지 않는다.
+    # 분석 실행 단계에서 매칭 데이터 부족 상태를 명시적으로 중단한다.
 
     business_df = filter_dataframe_by_business(df, business_type)
 
@@ -1149,38 +1149,16 @@ with st.sidebar:
     operation_goal = st.selectbox("운영 목표", ["초기 창업 리스크 감소", "브랜드 팝업 운영", "프랜차이즈 입점 검토", "로컬 브랜드 확장", "부동산 후보지 비교"], index=0)
 
     st.divider()
-    st.header("데이터 설정")
-    st.caption("프로젝트 폴더와 data 폴더 안의 CSV/XLSX/XLS 파일을 자동 탐색한다.")
-    uploaded_files = st.file_uploader("추가 CSV/Excel 업로드", type=["csv", "xlsx", "xls"], accept_multiple_files=True)
-    show_raw_data = st.checkbox("원본 데이터 미리보기", value=True)
+    st.caption("공공데이터와 AI 설정은 서버에서 안전하게 관리한다.")
 
-    st.divider()
-    st.header("AI 설정")
-    manual_gemini_api_key = st.text_input(
-        "Gemini API Key 직접 입력",
-        type="password",
-        value="",
-        placeholder="Secrets에 등록되어 있으면 비워두어도 됩니다.",
-    )
-    gemini_api_key = manual_gemini_api_key or DEFAULT_GEMINI_KEY
-    gemini_model_options = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-    gemini_model = st.selectbox(
-        "Gemini Model",
-        gemini_model_options,
-        index=gemini_model_options.index(DEFAULT_GEMINI_MODEL) if DEFAULT_GEMINI_MODEL in gemini_model_options else 0,
-    )
-    use_gemini = st.checkbox("Gemini 분석 사용", value=True)
-
-    st.divider()
-    st.header("이미지 생성")
-    manual_hf_token = st.text_input(
-        "Hugging Face Token 직접 입력",
-        type="password",
-        value="",
-        placeholder="Secrets에 등록되어 있으면 비워두어도 됩니다.",
-    )
-    hf_token = manual_hf_token or DEFAULT_HF_TOKEN
-    hf_model = st.selectbox("Hugging Face Image Model", ["black-forest-labs/FLUX.1-schnell", "stabilityai/stable-diffusion-xl-base-1.0", "stabilityai/stable-diffusion-2-1"], index=0)
+    # 공개 사용자 화면에서는 파일 업로드, API 키 입력, 모델 선택을 제공하지 않는다.
+    uploaded_files = None
+    show_raw_data = False
+    gemini_api_key = DEFAULT_GEMINI_KEY
+    gemini_model = DEFAULT_GEMINI_MODEL
+    use_gemini = True
+    hf_token = DEFAULT_HF_TOKEN
+    hf_model = DEFAULT_HF_MODEL
 
 
 # =========================================================
@@ -1199,7 +1177,7 @@ st.markdown(
 
 st.markdown("<div class='page-title'>NEXT-SPOT 데이터 기반 상권분석</div>", unsafe_allow_html=True)
 st.markdown(
-    "<div class='page-subtitle'>현재 폴더의 CSV/Excel 파일을 자동으로 읽고, 지역·업종 입력값과 연결해 Gemini 분석 근거로 사용한다.</div>",
+    "<div class='page-subtitle'>지역·업종 입력값과 사전 등록된 공공데이터를 연결해 상권 적합도와 실행 전략을 분석한다.</div>",
     unsafe_allow_html=True,
 )
 
@@ -1212,7 +1190,7 @@ mc1, mc2, mc3, mc4 = st.columns(4)
 with mc1:
     metric_card("탐색된 데이터 파일", f"{current_summary.get('file_count', 0):,}개", "CSV/XLSX/XLS 자동 탐색")
 with mc2:
-    metric_card("지역 기준 사용 행", f"{current_summary.get('row_count', 0):,}행", "매칭 없으면 전체 데이터 참고")
+    metric_card("지역 기준 사용 행", f"{current_summary.get('row_count', 0):,}행", "정확히 매칭된 지역 데이터만 사용")
 with mc3:
     metric_card("현재 계산 점수", f"{current_score.get('final_score')}점", get_fit_label(current_score.get("final_score")))
 with mc4:
@@ -1238,20 +1216,19 @@ with left_intro:
     )
 with right_intro:
     st.markdown("<div class='section-title'>현재 데이터 상태</div>", unsafe_allow_html=True)
-    files = current_dataset.get("files", [])
-    if files:
-        file_html = "".join([
-            f"<div style='margin-bottom:10px;'><b>{e(f['file_name'])}</b><br><span class='small-muted'>전체 {f['rows']:,}행 · 지역 매칭 {f['matched_rows']:,}행 · 업종 매칭 {f['business_rows']:,}행</span></div>"
-            for f in files[:8]
-        ])
-        st.markdown(f"<div class='soft-card'>{file_html}</div>", unsafe_allow_html=True)
+    if current_summary.get("file_count", 0) > 0:
+        matched_sources = current_summary.get("matched_file_count", 0)
+        matched_rows = current_summary.get("row_count", 0)
+        st.markdown(
+            f"<div class='soft-card'><b>공공데이터 연결 완료</b><br>"
+            f"<span class='small-muted'>지역 매칭 데이터 소스 {matched_sources:,}개 · 분석 가능 행 {matched_rows:,}행</span></div>",
+            unsafe_allow_html=True,
+        )
     else:
-        st.markdown("<div class='red-box'>CSV 또는 Excel 파일을 찾지 못했다. 현재 폴더 또는 data 폴더에 파일을 넣어야 한다.</div>", unsafe_allow_html=True)
+        st.markdown("<div class='red-box'>분석 데이터가 준비되지 않았다. 관리자 확인이 필요하다.</div>", unsafe_allow_html=True)
 
 if current_dataset.get("errors"):
-    with st.expander("파일 로딩 오류 보기"):
-        for err in current_dataset["errors"]:
-            st.write(err)
+    st.warning("일부 데이터 소스를 불러오지 못했다. 관리자 확인이 필요하다.")
 
 st.divider()
 
@@ -1271,6 +1248,9 @@ if analyze_button:
         st.stop()
     if current_summary.get("file_count", 0) <= 0:
         st.error("분석할 CSV/Excel 데이터 파일을 찾지 못했다. 현재 폴더 또는 data 폴더에 파일을 넣어야 한다.")
+        st.stop()
+    if current_summary.get("matched_file_count", 0) <= 0 or current_summary.get("row_count", 0) <= 0:
+        st.error("입력한 지역과 정확히 연결되는 공공데이터가 없어 분석을 중단했다. 지역명을 다시 확인해야 한다.")
         st.stop()
 
     inputs = {
@@ -1314,14 +1294,9 @@ if analyze_button:
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "model_used": used_model,
         "gemini_error": gemini_error,
-        "data_context": data_context,
-        "prompt": prompt,
         "summary": current_summary,
         "score_result": current_score,
-        "files": [
-            {k: v for k, v in f.items() if k not in {"raw_df", "filtered_df"}}
-            for f in current_dataset.get("files", [])
-        ],
+        "source_count": current_summary.get("matched_file_count", 0),
     }
 
     st.session_state.analysis = ai_data
@@ -1376,8 +1351,8 @@ else:
     with r8:
         metric_card("피크 시간대", summary.get("peak_time", "데이터 확인 필요"), "자동 탐색")
 
-    tab_report, tab_data, tab_score, tab_concept, tab_prompt = st.tabs([
-        "AI 분석 리포트", "공공데이터 근거", "점수 계산", "공간 콘셉트·이미지", "프롬프트/내보내기"
+    tab_report, tab_data, tab_score, tab_concept, tab_export = st.tabs([
+        "AI 분석 리포트", "공공데이터 근거", "점수 계산", "공간 콘셉트·이미지", "리포트 내보내기"
     ])
 
     with tab_report:
@@ -1438,19 +1413,7 @@ else:
             else:
                 st.info("상권명 또는 주소 컬럼을 찾지 못했다.")
 
-        st.markdown("#### 불러온 파일 목록")
-        file_table = pd.DataFrame(meta.get("files", []))
-        if not file_table.empty:
-            show_cols = [col for col in ["file_name", "rows", "cols", "matched_rows", "business_rows", "file_path"] if col in file_table.columns]
-            st.dataframe(file_table[show_cols], use_container_width=True, hide_index=True)
-
-        if show_raw_data:
-            st.markdown("#### 원본/필터 데이터 미리보기")
-            preview_tabs = st.tabs(["필터 결합 데이터", "원본 결합 데이터"])
-            with preview_tabs[0]:
-                st.dataframe(dataframe_preview(current_dataset.get("filtered_combined", pd.DataFrame())), use_container_width=True)
-            with preview_tabs[1]:
-                st.dataframe(dataframe_preview(current_dataset.get("raw_combined", pd.DataFrame())), use_container_width=True)
+        st.caption("내부 파일명, 서버 경로, 원본 데이터는 공개 화면에 표시하지 않는다.")
 
     with tab_score:
         st.markdown("### Brand-Space Fit Score 계산 근거")
@@ -1496,8 +1459,7 @@ else:
                 unsafe_allow_html=True,
             )
             image_prompt = concept.get("visual_prompt") or make_image_prompt(st.session_state.last_inputs)
-            st.markdown("#### 이미지 생성 프롬프트")
-            st.code(image_prompt, language="text")
+            st.caption("선택한 콘셉트와 타깃 정보를 기반으로 공간 시뮬레이션을 생성한다.")
         with c_right:
             st.markdown("#### Hugging Face 이미지 생성")
             if st.button("공간 시뮬레이션 이미지 생성", key="hf_image_run"):
@@ -1521,18 +1483,20 @@ else:
             else:
                 st.markdown("<div class='gray-box'>아직 생성된 이미지가 없다. Hugging Face 토큰을 입력한 뒤 버튼을 누르면 된다.</div>", unsafe_allow_html=True)
 
-    with tab_prompt:
-        st.markdown("### Gemini 프롬프트")
-        st.code(meta.get("prompt", ""), language="markdown")
-        st.markdown("### 데이터 컨텍스트")
-        st.code(meta.get("data_context", ""), language="markdown")
+    with tab_export:
+        st.markdown("### 분석 결과 내보내기")
 
-        export_json = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+        public_export = {k: v for k, v in data.items() if k != "_meta"}
+        public_export["meta"] = {
+            "generated_at": meta.get("generated_at"),
+            "model_used": meta.get("model_used"),
+            "matched_source_count": meta.get("source_count", 0),
+        }
+        export_json = json.dumps(public_export, ensure_ascii=False, indent=2, default=str)
         report_text = f"""
 # {report.get('title', 'NEXT-SPOT 상권분석 리포트')}
 
 생성 시각: {meta.get('generated_at')}
-사용 모델: {meta.get('model_used')}
 
 ## 요약
 {data.get('summary')}
@@ -1568,14 +1532,12 @@ else:
 {report.get('limitations', '')}
 """.strip()
 
-        d1, d2, d3 = st.columns(3)
+        d1, d2 = st.columns(2)
         with d1:
-            st.download_button("분석 JSON 다운로드", data=export_json, file_name="next_spot_data_based_analysis.json", mime="application/json", use_container_width=True)
+            st.download_button("분석 JSON 다운로드", data=export_json, file_name="next_spot_analysis.json", mime="application/json", use_container_width=True)
         with d2:
-            st.download_button("리포트 Markdown 다운로드", data=report_text, file_name="next_spot_data_based_report.md", mime="text/markdown", use_container_width=True)
-        with d3:
-            st.download_button("Gemini 프롬프트 다운로드", data=meta.get("prompt", ""), file_name="next_spot_gemini_prompt.txt", mime="text/plain", use_container_width=True)
+            st.download_button("리포트 Markdown 다운로드", data=report_text, file_name="next_spot_report.md", mime="text/markdown", use_container_width=True)
 
 
 st.divider()
-st.caption("NEXT-SPOT Data-based MVP | Streamlit · Local CSV/Excel · Gemini · Hugging Face")
+st.caption("NEXT-SPOT Secure MVP | Public Data · AI Market Analysis")
