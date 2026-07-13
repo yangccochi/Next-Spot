@@ -115,7 +115,7 @@ st.markdown(
         box-shadow:0 2px 10px rgba(15,23,42,0.04); min-height:145px;
     }
     .metric-label { color:#334155; font-size:14px; font-weight:800; margin-bottom:16px; }
-    .metric-value { font-size:31px; font-weight:800; color:#0f172a; letter-spacing:-1px; }
+    .metric-value { font-size:clamp(24px,2.2vw,31px); font-weight:800; color:#0f172a; letter-spacing:-1px; line-height:1.25; word-break:keep-all; overflow-wrap:anywhere; }
     .metric-caption { color:#4f46e5; font-size:13px; font-weight:700; margin-top:12px; }
     .soft-card { background:#ffffff; border:1px solid #e5e7eb; border-radius:18px; padding:22px; box-shadow:0 2px 10px rgba(15,23,42,0.04); }
     .dark-panel { background:linear-gradient(135deg,#111827 0%,#1e1b4b 100%); border-radius:22px; color:white; padding:30px; min-height:440px; }
@@ -497,16 +497,156 @@ def detect_demographics(df: pd.DataFrame) -> dict[str, Any]:
     return {"age": age_groups, "female": female, "male": male}
 
 
-def build_market_dataset(location: str, selected_gu: str, business_type: str, manual_uploads: list[Any] | None = None) -> dict[str, Any]:
+
+BUSINESS_CATEGORY_ALIASES = {
+    "카페": ["커피-음료", "카페", "커피", "음료"],
+    "커피": ["커피-음료", "커피", "카페"],
+    "디저트": ["커피-음료", "제과점", "베이커리", "디저트"],
+    "베이커리": ["제과점", "베이커리", "빵"],
+    "음식점": ["한식음식점", "중식음식점", "일식음식점", "양식음식점", "분식전문점"],
+    "한식": ["한식음식점"],
+    "중식": ["중식음식점"],
+    "일식": ["일식음식점"],
+    "양식": ["양식음식점"],
+    "편의점": ["편의점"],
+    "의류": ["일반의류", "의류"],
+    "미용": ["미용실", "네일숍", "피부관리실"],
+}
+
+
+def classify_market_file(df: pd.DataFrame) -> str:
+    """서울 상권 데이터 파일의 역할을 컬럼 구조로 판별한다."""
+    columns = set(map(str, df.columns))
+
+    if {"TOT_FLPOP_CO", "TRDAR_CD", "TRDAR_CD_NM"}.issubset(columns):
+        return "foot_traffic"
+    if {"THSMON_SELNG_AMT", "THSMON_SELNG_CO", "SVC_INDUTY_CD_NM"}.issubset(columns):
+        return "sales"
+    if {"STOR_CO", "SVC_INDUTY_CD_NM", "TRDAR_CD"}.issubset(columns):
+        return "stores"
+    return "other"
+
+
+def expand_business_terms(business_type: str) -> list[str]:
+    """
+    사용자 표현을 서울 상권 데이터의 서비스 업종명으로 확장한다.
+    예: 카페 -> 커피-음료
+    """
+    raw_terms = [
+        normalize_text(x)
+        for x in re.split(r"[,/·\s]+", str(business_type or ""))
+        if str(x).strip()
+    ]
+    normalized_full = normalize_text(business_type or "")
+    if normalized_full:
+        raw_terms.append(normalized_full)
+
+    expanded: list[str] = []
+    for term in raw_terms:
+        if len(term) >= 2:
+            expanded.append(term)
+
+        for alias_key, aliases in BUSINESS_CATEGORY_ALIASES.items():
+            key_n = normalize_text(alias_key)
+            if key_n in term or term in key_n:
+                expanded.extend(normalize_text(alias) for alias in aliases)
+
+    return list(dict.fromkeys(term for term in expanded if len(term) >= 2))
+
+
+def filter_business_rows_exact(df: pd.DataFrame, business_type: str) -> pd.DataFrame:
+    """서비스 업종명 컬럼에서 사용자 업종과 대응되는 행만 추출한다."""
+    if df is None or df.empty or "SVC_INDUTY_CD_NM" not in df.columns:
+        return pd.DataFrame()
+
+    terms = expand_business_terms(business_type)
+    if not terms:
+        return pd.DataFrame()
+
+    values = df["SVC_INDUTY_CD_NM"].astype(str).map(normalize_text)
+    mask = pd.Series(False, index=df.index)
+
+    for term in terms:
+        mask = mask | values.str.contains(term, na=False, regex=False)
+
+    return df.loc[mask].copy()
+
+
+def select_latest_common_quarter(role_frames: dict[str, pd.DataFrame]) -> int | None:
+    """
+    유동인구·매출·점포 데이터에 공통으로 존재하는 가장 최신 분기를 선택한다.
+    데이터 기간이 다른 파일을 그대로 합산하지 않는다.
+    """
+    quarter_sets: list[set[int]] = []
+
+    for role in ("foot_traffic", "sales", "stores"):
+        frame = role_frames.get(role, pd.DataFrame())
+        if frame.empty or "STDR_YYQU_CD" not in frame.columns:
+            continue
+
+        values = pd.to_numeric(frame["STDR_YYQU_CD"], errors="coerce").dropna().astype(int)
+        if not values.empty:
+            quarter_sets.append(set(values.tolist()))
+
+    if not quarter_sets:
+        return None
+
+    common = set.intersection(*quarter_sets) if len(quarter_sets) >= 2 else quarter_sets[0]
+    if common:
+        return max(common)
+
+    # 공통 분기가 없으면 각 파일 최신 분기 중 가장 오래된 값을 사용하되,
+    # 실제 존재하지 않는 분기 합산을 방지하기 위해 분석 신뢰도를 낮춘다.
+    return min(max(values) for values in quarter_sets if values)
+
+
+def filter_quarter(df: pd.DataFrame, quarter_code: int | None) -> pd.DataFrame:
+    if df is None or df.empty or quarter_code is None or "STDR_YYQU_CD" not in df.columns:
+        return df.copy() if df is not None else pd.DataFrame()
+
+    quarter_values = pd.to_numeric(df["STDR_YYQU_CD"], errors="coerce")
+    return df.loc[quarter_values == int(quarter_code)].copy()
+
+
+def quarter_label(quarter_code: int | None) -> str:
+    if not quarter_code:
+        return "기준 분기 확인 필요"
+
+    text = str(int(quarter_code))
+    if len(text) == 5:
+        return f"{text[:4]}년 {text[4]}분기"
+    return text
+
+
+def safe_sum_column(df: pd.DataFrame, column: str) -> float:
+    if df is None or df.empty or column not in df.columns:
+        return 0.0
+    return float(numeric_series(df, column).fillna(0).sum())
+
+
+def build_market_dataset(
+    location: str,
+    selected_gu: str,
+    business_type: str,
+    manual_uploads: list[Any] | None = None,
+) -> dict[str, Any]:
+    """
+    서로 다른 성격의 공공데이터를 한 DataFrame으로 합치지 않는다.
+    유동인구·매출·점포 테이블을 역할별로 분리해 보관한다.
+    """
     keywords = expand_location_keywords(location, selected_gu)
     discovered = discover_project_files(str(BASE_DIR))
 
     file_entries: list[dict[str, Any]] = []
-    all_filtered_frames: list[pd.DataFrame] = []
-    all_raw_frames: list[pd.DataFrame] = []
+    role_frame_lists: dict[str, list[pd.DataFrame]] = {
+        "foot_traffic": [],
+        "sales": [],
+        "stores": [],
+        "other": [],
+    }
     errors: list[str] = []
+    raw_row_count = 0
 
-    # 1) 프로젝트 폴더 파일 자동 탐색
     for file_path_text in discovered:
         df, err = read_data_file(file_path_text)
         if err:
@@ -515,16 +655,21 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
         if df.empty:
             continue
 
+        raw_row_count += len(df)
+        role = classify_market_file(df)
         filtered = filter_dataframe_by_keywords(df, keywords)
-        business_filtered = filter_dataframe_by_business(filtered, business_type) if not filtered.empty else pd.DataFrame()
+        business_filtered = (
+            filter_business_rows_exact(filtered, business_type)
+            if not filtered.empty and role in {"sales", "stores"}
+            else pd.DataFrame()
+        )
 
-        # 보안·정확성 원칙: 지역이 매칭되지 않으면 전체 파일을 분석에 사용하지 않는다.
-        all_raw_frames.append(df)
         if not filtered.empty:
-            all_filtered_frames.append(filtered)
+            role_frame_lists.setdefault(role, []).append(filtered)
 
         file_entries.append({
             "file_name": Path(file_path_text).name,
+            "role": role,
             "rows": len(df),
             "cols": len(df.columns),
             "matched_rows": len(filtered),
@@ -534,7 +679,7 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
             "filtered_df": filtered,
         })
 
-    # 2) 화면에서 직접 업로드한 파일 처리
+    # 공개 버전에서는 manual_uploads가 None이지만, 함수 호환성은 유지한다.
     if manual_uploads:
         for upload in manual_uploads:
             try:
@@ -545,14 +690,23 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
                     df = pd.read_excel(upload)
                 else:
                     continue
+
                 df = clean_dataframe(df)
+                raw_row_count += len(df)
+                role = classify_market_file(df)
                 filtered = filter_dataframe_by_keywords(df, keywords)
-                business_filtered = filter_dataframe_by_business(filtered, business_type) if not filtered.empty else pd.DataFrame()
-                all_raw_frames.append(df)
+                business_filtered = (
+                    filter_business_rows_exact(filtered, business_type)
+                    if not filtered.empty and role in {"sales", "stores"}
+                    else pd.DataFrame()
+                )
+
                 if not filtered.empty:
-                    all_filtered_frames.append(filtered)
+                    role_frame_lists.setdefault(role, []).append(filtered)
+
                 file_entries.append({
                     "file_name": upload.name,
+                    "role": role,
                     "rows": len(df),
                     "cols": len(df.columns),
                     "matched_rows": len(filtered),
@@ -564,105 +718,244 @@ def build_market_dataset(location: str, selected_gu: str, business_type: str, ma
             except Exception as err:
                 errors.append(f"{upload.name}: {err}")
 
-    if all_filtered_frames:
-        filtered_combined = pd.concat(all_filtered_frames, ignore_index=True, sort=False)
-    else:
-        filtered_combined = pd.DataFrame()
+    role_frames: dict[str, pd.DataFrame] = {}
+    for role, frames in role_frame_lists.items():
+        role_frames[role] = (
+            pd.concat(frames, ignore_index=True, sort=False)
+            if frames
+            else pd.DataFrame()
+        )
 
-    if all_raw_frames:
-        raw_combined = pd.concat(all_raw_frames, ignore_index=True, sort=False)
-    else:
-        raw_combined = pd.DataFrame()
+    # 기존 화면 코드와의 호환용이다. 지표 계산에는 사용하지 않는다.
+    non_empty_filtered = [
+        frame for role, frame in role_frames.items()
+        if role != "other" and not frame.empty
+    ]
+    filtered_combined = (
+        pd.concat(non_empty_filtered, ignore_index=True, sort=False)
+        if non_empty_filtered
+        else pd.DataFrame()
+    )
 
     return {
         "files": file_entries,
         "errors": errors,
+        "role_frames": role_frames,
         "filtered_combined": filtered_combined,
-        "raw_combined": raw_combined,
+        "raw_combined": pd.DataFrame(),
+        "raw_row_count": raw_row_count,
         "keywords": keywords,
     }
 
 
-def summarize_market_dataset(dataset: dict[str, Any], business_type: str, expected_price: int) -> dict[str, Any]:
-    df = dataset.get("filtered_combined", pd.DataFrame())
-    raw_df = dataset.get("raw_combined", pd.DataFrame())
+def summarize_market_dataset(
+    dataset: dict[str, Any],
+    business_type: str,
+    expected_price: int,
+) -> dict[str, Any]:
+    """
+    파일별 공식 핵심 컬럼만 사용해 지표를 계산한다.
 
-    # 지역 필터 결과가 없을 때 전체 원본 데이터로 대체하지 않는다.
-    # 분석 실행 단계에서 매칭 데이터 부족 상태를 명시적으로 중단한다.
+    - 유동인구: TOT_FLPOP_CO
+    - 매출: THSMON_SELNG_AMT
+    - 결제 건수: THSMON_SELNG_CO
+    - 점포 수: STOR_CO
+    """
+    role_frames = dataset.get("role_frames", {})
+    quarter_code = select_latest_common_quarter(role_frames)
 
-    business_df = filter_dataframe_by_business(df, business_type)
+    foot_df = filter_quarter(role_frames.get("foot_traffic", pd.DataFrame()), quarter_code)
+    sales_df = filter_quarter(role_frames.get("sales", pd.DataFrame()), quarter_code)
+    stores_df = filter_quarter(role_frames.get("stores", pd.DataFrame()), quarter_code)
 
-    foot_total, foot_cols = sum_relevant_columns(
-        df,
-        FOOT_TRAFFIC_HINTS,
-        exclude_hints=["비율", "rate", "percent"],
-        preferred_hints=["총", "합계", "계", "tot", "total"]
-    )
-    if foot_total <= 0:
-        foot_total, foot_cols = sum_relevant_columns(df, FOOT_TRAFFIC_HINTS, exclude_hints=["비율", "rate", "percent"])
+    target_sales_df = filter_business_rows_exact(sales_df, business_type)
+    target_stores_df = filter_business_rows_exact(stores_df, business_type)
 
-    sales_total, sales_cols = sum_relevant_columns(
-        df,
-        SALES_AMOUNT_HINTS,
-        exclude_hints=["건수", "count", "cnt", "점포", "store"],
-        preferred_hints=["금액", "amount", "amt"]
-    )
+    foot_total = safe_sum_column(foot_df, "TOT_FLPOP_CO")
 
-    sales_count, sales_count_cols = sum_relevant_columns(
-        df,
-        SALES_COUNT_HINTS,
-        exclude_hints=["금액", "amount", "amt", "점포", "store"]
-    )
-
-    store_count_total, store_count_cols = sum_relevant_columns(
-        df,
-        STORE_COUNT_HINTS,
-        exclude_hints=["비율", "rate", "percent"]
+    # 사용자 업종 분석이므로 화면의 추정 매출·객단가는 선택 업종 기준으로 계산한다.
+    target_sales_total = safe_sum_column(target_sales_df, "THSMON_SELNG_AMT")
+    target_sales_count = safe_sum_column(target_sales_df, "THSMON_SELNG_CO")
+    avg_payment = (
+        int(target_sales_total / target_sales_count)
+        if target_sales_total > 0 and target_sales_count > 0
+        else 0
     )
 
-    category_cols = find_columns_by_hints(df, CATEGORY_COL_HINTS)
-    address_cols = find_columns_by_hints(df, TEXT_COL_HINTS)
+    market_sales_total = safe_sum_column(sales_df, "THSMON_SELNG_AMT")
+    market_sales_count = safe_sum_column(sales_df, "THSMON_SELNG_CO")
 
-    # 소상공인 상가정보처럼 행 하나가 점포 하나인 데이터는 점포 수 컬럼이 없어도 행 수를 점포 수로 사용한다.
-    if store_count_total <= 0 and category_cols and address_cols:
-        store_count_total = float(len(df))
+    store_count_total = safe_sum_column(stores_df, "STOR_CO")
+    target_store_count = safe_sum_column(target_stores_df, "STOR_CO")
+    competition_ratio = (
+        round(target_store_count / store_count_total * 100, 2)
+        if store_count_total > 0
+        else 0
+    )
 
-    target_store_count = len(business_df)
-    competition_ratio = round(target_store_count / len(df) * 100, 2) if len(df) > 0 else 0
-    avg_payment = int(sales_total / sales_count) if sales_total > 0 and sales_count > 0 else 0
-    weekend_ratio, weekend_cols = detect_weekend_ratio(df)
-    peak_time, time_sums = detect_peak_time(df)
-    demographics = detect_demographics(df)
+    # 시간대·주말 지표는 유동인구 파일만 사용한다.
+    time_columns = {
+        "TMZON_00_06_FLPOP_CO": "00~06시",
+        "TMZON_06_11_FLPOP_CO": "06~11시",
+        "TMZON_11_14_FLPOP_CO": "11~14시",
+        "TMZON_14_17_FLPOP_CO": "14~17시",
+        "TMZON_17_21_FLPOP_CO": "17~21시",
+        "TMZON_21_24_FLPOP_CO": "21~24시",
+    }
+    time_sums = {
+        label: safe_sum_column(foot_df, column)
+        for column, label in time_columns.items()
+        if column in foot_df.columns
+    }
+    peak_time = (
+        max(time_sums, key=time_sums.get)
+        if time_sums and max(time_sums.values()) > 0
+        else "데이터 확인 필요"
+    )
 
-    top_categories = top_value_counts(df, CATEGORY_COL_HINTS, 10)
-    top_areas = top_value_counts(df, ["상권_코드_명", "상권명", "행정동", "법정동", "도로명", "주소"], 10)
+    weekday_columns = [
+        "MON_FLPOP_CO", "TUES_FLPOP_CO", "WED_FLPOP_CO",
+        "THUR_FLPOP_CO", "FRI_FLPOP_CO", "SAT_FLPOP_CO", "SUN_FLPOP_CO",
+    ]
+    weekday_total = sum(safe_sum_column(foot_df, col) for col in weekday_columns)
+    weekend_total = (
+        safe_sum_column(foot_df, "SAT_FLPOP_CO")
+        + safe_sum_column(foot_df, "SUN_FLPOP_CO")
+    )
+    weekend_ratio = (
+        round(weekend_total / weekday_total * 100, 1)
+        if weekday_total > 0
+        else 0
+    )
+
+    # 성별·연령 비중
+    male = safe_sum_column(foot_df, "ML_FLPOP_CO")
+    female = safe_sum_column(foot_df, "FML_FLPOP_CO")
+    gender_total = male + female
+
+    age_values = {
+        "10대": safe_sum_column(foot_df, "AGRDE_10_FLPOP_CO"),
+        "20대": safe_sum_column(foot_df, "AGRDE_20_FLPOP_CO"),
+        "30대": safe_sum_column(foot_df, "AGRDE_30_FLPOP_CO"),
+        "40대 이상": (
+            safe_sum_column(foot_df, "AGRDE_40_FLPOP_CO")
+            + safe_sum_column(foot_df, "AGRDE_50_FLPOP_CO")
+            + safe_sum_column(foot_df, "AGRDE_60_ABOVE_FLPOP_CO")
+        ),
+    }
+    age_total = sum(age_values.values())
+    age_percent = (
+        {key: round(value / age_total * 100) for key, value in age_values.items()}
+        if age_total > 0
+        else {key: 0 for key in age_values}
+    )
+
+    demographics = {
+        "age": age_percent,
+        "female": round(female / gender_total * 100) if gender_total > 0 else 0,
+        "male": round(male / gender_total * 100) if gender_total > 0 else 0,
+    }
+
+    # 점포 수 기준 상위 업종
+    if not stores_df.empty and {"SVC_INDUTY_CD_NM", "STOR_CO"}.issubset(stores_df.columns):
+        category_series = (
+            stores_df.assign(_stor=numeric_series(stores_df, "STOR_CO").fillna(0))
+            .groupby("SVC_INDUTY_CD_NM", dropna=True)["_stor"]
+            .sum()
+            .sort_values(ascending=False)
+            .head(10)
+        )
+        top_categories = {
+            str(name): int(round(value))
+            for name, value in category_series.items()
+        }
+    else:
+        top_categories = {}
+
+    # 상권별 유동인구 상위 지역
+    if not foot_df.empty and {"TRDAR_CD_NM", "TOT_FLPOP_CO"}.issubset(foot_df.columns):
+        area_series = (
+            foot_df.assign(_foot=numeric_series(foot_df, "TOT_FLPOP_CO").fillna(0))
+            .groupby("TRDAR_CD_NM", dropna=True)["_foot"]
+            .sum()
+            .sort_values(ascending=False)
+            .head(10)
+        )
+        top_areas = {
+            str(name): int(round(value))
+            for name, value in area_series.items()
+        }
+    else:
+        top_areas = {}
+
+    target_categories = []
+    if not target_sales_df.empty and "SVC_INDUTY_CD_NM" in target_sales_df.columns:
+        target_categories = sorted(
+            target_sales_df["SVC_INDUTY_CD_NM"].dropna().astype(str).unique().tolist()
+        )
+
+    required_checks = {
+        "유동인구": foot_total > 0,
+        "선택 업종 매출": target_sales_total > 0,
+        "선택 업종 결제 건수": target_sales_count > 0,
+        "전체 점포 수": store_count_total > 0,
+        "선택 업종 점포 수": target_store_count > 0,
+        "공통 기준 분기": quarter_code is not None,
+    }
+    data_confidence_score = round(
+        sum(required_checks.values()) / len(required_checks) * 100
+    )
+
+    row_count = len(foot_df) + len(sales_df) + len(stores_df)
 
     return {
-        "row_count": len(df),
-        "raw_row_count": len(raw_df),
+        "row_count": row_count,
+        "raw_row_count": int(dataset.get("raw_row_count", 0)),
         "file_count": len(dataset.get("files", [])),
-        "matched_file_count": sum(1 for f in dataset.get("files", []) if f.get("matched_rows", 0) > 0),
-        "estimated_foot_traffic_total": int(foot_total),
-        "estimated_sales_total": int(sales_total),
-        "estimated_sales_count": int(sales_count),
-        "store_count_total": int(store_count_total),
-        "target_store_count": int(target_store_count),
+        "matched_file_count": sum(
+            1 for file in dataset.get("files", [])
+            if file.get("matched_rows", 0) > 0
+        ),
+        "data_quarter": int(quarter_code) if quarter_code else None,
+        "data_quarter_label": quarter_label(quarter_code),
+        "data_confidence_score": data_confidence_score,
+        "data_checks": required_checks,
+        "estimated_foot_traffic_total": int(round(foot_total)),
+        "estimated_sales_total": int(round(target_sales_total)),
+        "estimated_sales_count": int(round(target_sales_count)),
+        "market_sales_total": int(round(market_sales_total)),
+        "market_sales_count": int(round(market_sales_count)),
+        "store_count_total": int(round(store_count_total)),
+        "target_store_count": int(round(target_store_count)),
         "competition_ratio": competition_ratio,
         "avg_payment": avg_payment,
         "expected_price": expected_price,
-        "weekend_ratio": round(weekend_ratio, 1) if weekend_ratio > 0 else 0,
+        "weekend_ratio": weekend_ratio,
         "peak_time": peak_time,
         "top_categories": top_categories,
         "top_areas": top_areas,
         "demographics": demographics,
+        "target_categories": target_categories,
         "used_columns": {
-            "foot_traffic": foot_cols[:12],
-            "sales_amount": sales_cols[:12],
-            "sales_count": sales_count_cols[:12],
-            "store_count": store_count_cols[:12],
-            "weekend": weekend_cols[:12],
+            "foot_traffic": ["TOT_FLPOP_CO"] if "TOT_FLPOP_CO" in foot_df.columns else [],
+            "sales_amount": ["THSMON_SELNG_AMT"] if "THSMON_SELNG_AMT" in sales_df.columns else [],
+            "sales_count": ["THSMON_SELNG_CO"] if "THSMON_SELNG_CO" in sales_df.columns else [],
+            "store_count": ["STOR_CO"] if "STOR_CO" in stores_df.columns else [],
+            "weekend": [
+                col for col in ["SAT_FLPOP_CO", "SUN_FLPOP_CO"]
+                if col in foot_df.columns
+            ],
         },
-        "time_sums": dict(sorted(time_sums.items(), key=lambda item: item[1], reverse=True)[:10]),
+        "time_sums": dict(
+            sorted(time_sums.items(), key=lambda item: item[1], reverse=True)
+        ),
+        "source_row_counts": {
+            "foot_traffic": len(foot_df),
+            "sales": len(sales_df),
+            "stores": len(stores_df),
+            "target_sales": len(target_sales_df),
+            "target_stores": len(target_stores_df),
+        },
     }
 
 
@@ -796,7 +1089,7 @@ def make_data_context(dataset: dict[str, Any], summary: dict[str, Any], score_re
 - 추정 매출 합계: {summary.get('estimated_sales_total', 0):,}원
 - 추정 매출/결제 건수: {summary.get('estimated_sales_count', 0):,}건
 - 점포 수 합계 또는 점포성 행 수: {summary.get('store_count_total', 0):,}
-- 예정 업종 관련 행 수: {summary.get('target_store_count', 0):,}
+- 선택 업종 점포 수: {summary.get('target_store_count', 0):,}
 - 예정 업종 비중: {summary.get('competition_ratio', 0)}%
 - 공공데이터 기반 평균 결제액 추정: {summary.get('avg_payment', 0):,}원
 - 주말 비중 추정: {summary.get('weekend_ratio', 0)}%
@@ -1031,15 +1324,15 @@ def make_local_analysis(summary: dict[str, Any], score_result: dict[str, Any], i
         "report": {
             "title": f"{location} {business_type} 데이터 기반 상권분석 리포트",
             "executive_summary": "Gemini API를 사용하지 않았거나 호출에 실패해 로컬 공공데이터 계산 결과를 중심으로 분석했다. 점수는 유동인구, 매출 규모, 객단가 적합성, 경쟁 강도, 점포 밀도를 조합해 산정했다. 데이터가 0으로 표시된 항목은 원본 파일에 해당 컬럼이 없거나 자동 탐색이 어려운 경우다. 최종 창업 의사결정 전에는 임대료, 카드매출, 현장 경쟁점 조사가 추가되어야 한다.",
-            "market_diagnosis": f"분석에 사용한 지역 필터 행 수는 {summary.get('row_count', 0):,}행이다. 유동인구와 매출 컬럼이 확인된 경우 이를 수요 지표로 사용했고, 확인되지 않은 경우 데이터 확인 필요로 처리했다.",
+            "market_diagnosis": f"분석에 사용한 동일 분기 분석 레코드 수는 {summary.get('row_count', 0):,}행이다. 유동인구와 매출 컬럼이 확인된 경우 이를 수요 지표로 사용했고, 확인되지 않은 경우 데이터 확인 필요로 처리했다.",
             "consumer_analysis": f"주 타깃은 {target}이다. 데이터만으로 소비 동기를 단정하기 어렵기 때문에, 방문 목적과 시간대는 현장 관찰 또는 추가 설문으로 보완해야 한다.",
-            "competition_analysis": f"관련 업종 행 수는 {summary.get('target_store_count', 0):,}건이며 비중은 {summary.get('competition_ratio', 0)}%다. 경쟁이 높다면 수요 검증 신호와 차별화 부담이 동시에 존재한다.",
+            "competition_analysis": f"선택 업종 점포 수는 {summary.get('target_store_count', 0):,}건이며 비중은 {summary.get('competition_ratio', 0)}%다. 경쟁이 높다면 수요 검증 신호와 차별화 부담이 동시에 존재한다.",
             "price_strategy": f"사용자 예상 평균 판매가는 {inputs.get('expected_price', 0):,}원이고, 데이터 기반 평균 결제액 추정은 {summary.get('avg_payment', 0):,}원이다. 차이가 크면 세트 구성, 객단가 단계화, 프리미엄 옵션 분리가 필요하다.",
             "operation_strategy": "초기에는 피크 시간대 후보와 주말 비중 데이터를 기준으로 영업시간과 인력 배치를 설계한다. 데이터가 부족한 경우 2주 단위 POS·방문객 카운팅으로 보정한다.",
             "branding_strategy": f"{mood}를 브랜드 메시지와 공간 경험으로 일관되게 연결해야 한다. 간판, 메뉴판, 대표 상품, 포토존의 시각 언어를 통일하는 것이 중요하다.",
-            "risk_analysis": "원본 파일의 컬럼 구조가 서로 다르면 자동 합산 과정에서 일부 지표가 과소 또는 과대 추정될 수 있다. 동일 기간·동일 상권 단위의 데이터인지 확인이 필요하다.",
+            "risk_analysis": "유동인구·매출·점포 데이터를 같은 분기로 맞췄지만, 공공데이터의 집계 방식과 실제 매장 성과에는 차이가 있을 수 있다. 동일 기간·동일 상권 단위의 데이터인지 확인이 필요하다.",
             "action_plan": ["원본 데이터의 기준 연도와 분기를 확인한다", "동일 업종 경쟁점 10곳을 현장 조사한다", "2주간 예상 판매가와 방문 전환율을 검증한다"],
-            "score_rationale": ["유동인구·매출·점포 수 컬럼을 자동 탐색해 점수화했다", "예상 판매가와 평균 결제액 추정의 차이를 반영했다", "관련 업종 비중을 경쟁 강도 지표로 사용했다"],
+            "score_rationale": ["공식 핵심 컬럼(TOT_FLPOP_CO, THSMON_SELNG_AMT, THSMON_SELNG_CO, STOR_CO)만 사용해 점수화했다", "예상 판매가와 평균 결제액 추정의 차이를 반영했다", "관련 업종 비중을 경쟁 강도 지표로 사용했다"],
             "final_decision": "조건부 추천. 데이터가 충분히 매칭된 경우 입점 검토가 가능하지만, 세부 매출과 임대료 검증이 필요하다.",
             "limitations": "CSV/Excel 파일의 컬럼명이 표준화되어 있지 않으면 일부 수치가 자동 탐색되지 않을 수 있다. 카드매출, 임대료, 공실률, 현장 유동인구는 추가 데이터가 필요하다.",
         },
@@ -1190,11 +1483,11 @@ mc1, mc2, mc3, mc4 = st.columns(4)
 with mc1:
     metric_card("탐색된 데이터 파일", f"{current_summary.get('file_count', 0):,}개", "CSV/XLSX/XLS 자동 탐색")
 with mc2:
-    metric_card("지역 기준 사용 행", f"{current_summary.get('row_count', 0):,}행", "정확히 매칭된 지역 데이터만 사용")
+    metric_card("분석 레코드", f"{current_summary.get('row_count', 0):,}행", current_summary.get("data_quarter_label", "기준 분기 확인 필요"))
 with mc3:
     metric_card("현재 계산 점수", f"{current_score.get('final_score')}점", get_fit_label(current_score.get("final_score")))
 with mc4:
-    metric_card("평균 결제액 추정", format_won(current_summary.get("avg_payment", 0)), "매출/건수 컬럼 기반")
+    metric_card("선택 업종 객단가", format_won(current_summary.get("avg_payment", 0)), current_summary.get("data_quarter_label", "동일 분기 기준"))
 
 left_intro, right_intro = st.columns([1.5, 1])
 with left_intro:
@@ -1335,21 +1628,21 @@ else:
     with r1:
         metric_card("Brand-Space Fit Score", f"{data.get('fit_score')}점", data.get("fit_label"))
     with r2:
-        metric_card("추정 유동인구", format_people(summary.get("estimated_foot_traffic_total", 0)), "공공데이터 컬럼 기반")
+        metric_card("추정 유동인구", format_people(summary.get("estimated_foot_traffic_total", 0)), summary.get("data_quarter_label", "동일 분기 기준"))
     with r3:
-        metric_card("추정 매출", format_won(summary.get("estimated_sales_total", 0)), "매출 금액 컬럼 기반")
+        metric_card("선택 업종 추정 매출", format_won(summary.get("estimated_sales_total", 0)), summary.get("data_quarter_label", "동일 분기 기준"))
     with r4:
-        metric_card("평균 결제액", format_won(summary.get("avg_payment", 0)), "매출/건수 기반")
+        metric_card("선택 업종 객단가", format_won(summary.get("avg_payment", 0)), "매출액 ÷ 결제 건수")
 
     r5, r6, r7, r8 = st.columns(4)
     with r5:
-        metric_card("분석 행 수", f"{summary.get('row_count', 0):,}행", "지역 필터 기준")
+        metric_card("분석 레코드", f"{summary.get('row_count', 0):,}행", summary.get("data_quarter_label", "동일 분기 기준"))
     with r6:
-        metric_card("점포 수", format_count(summary.get("store_count_total", 0), "개"), "점포수 또는 점포성 행")
+        metric_card("전체 점포 수", format_count(summary.get("store_count_total", 0), "개"), "STOR_CO 합계")
     with r7:
-        metric_card("예정 업종 관련", format_count(summary.get("target_store_count", 0), "건"), f"비중 {summary.get('competition_ratio', 0)}%")
+        metric_card("선택 업종 점포", format_count(summary.get("target_store_count", 0), "개"), f"전체 점포 중 {summary.get('competition_ratio', 0)}%")
     with r8:
-        metric_card("피크 시간대", summary.get("peak_time", "데이터 확인 필요"), "자동 탐색")
+        metric_card("피크 시간대", summary.get("peak_time", "데이터 확인 필요"), "유동인구 시간대별 합계")
 
     tab_report, tab_data, tab_score, tab_concept, tab_export = st.tabs([
         "AI 분석 리포트", "공공데이터 근거", "점수 계산", "공간 콘셉트·이미지", "리포트 내보내기"
@@ -1385,14 +1678,17 @@ else:
         st.markdown("### 공공데이터 요약")
         evidence_df = pd.DataFrame([
             {"항목": "탐색된 데이터 파일", "값": f"{summary.get('file_count', 0):,}개"},
-            {"항목": "지역 기준 사용 행", "값": f"{summary.get('row_count', 0):,}행"},
+            {"항목": "분석 기준 분기", "값": summary.get("data_quarter_label", "확인 필요")},
+            {"항목": "분석 레코드", "값": f"{summary.get('row_count', 0):,}행"},
             {"항목": "원본 전체 행", "값": f"{summary.get('raw_row_count', 0):,}행"},
             {"항목": "추정 유동인구", "값": format_people(summary.get("estimated_foot_traffic_total", 0))},
-            {"항목": "추정 매출", "값": format_won(summary.get("estimated_sales_total", 0))},
+            {"항목": "선택 업종 추정 매출", "값": format_won(summary.get("estimated_sales_total", 0))},
+            {"항목": "전체 상권 추정 매출", "값": format_won(summary.get("market_sales_total", 0))},
             {"항목": "추정 결제/매출 건수", "값": format_count(summary.get("estimated_sales_count", 0), "건")},
-            {"항목": "점포 수 합계", "값": format_count(summary.get("store_count_total", 0), "개")},
-            {"항목": "예정 업종 관련 행", "값": format_count(summary.get("target_store_count", 0), "건")},
-            {"항목": "예정 업종 비중", "값": f"{summary.get('competition_ratio', 0)}%"},
+            {"항목": "전체 점포 수", "값": format_count(summary.get("store_count_total", 0), "개")},
+            {"항목": "선택 업종 점포 수", "값": format_count(summary.get("target_store_count", 0), "개")},
+            {"항목": "선택 업종 점포 비중", "값": f"{summary.get('competition_ratio', 0)}%"},
+            {"항목": "데이터 신뢰도", "값": f"{summary.get('data_confidence_score', 0)}점"},
             {"항목": "주말 비중", "값": f"{summary.get('weekend_ratio', 0)}%" if summary.get("weekend_ratio", 0) else "데이터 확인 필요"},
         ])
         st.dataframe(evidence_df, use_container_width=True, hide_index=True)
@@ -1402,14 +1698,14 @@ else:
             st.markdown("#### 주요 업종 분포 TOP 10")
             top_categories = summary.get("top_categories", {})
             if top_categories:
-                st.dataframe(pd.DataFrame(list(top_categories.items()), columns=["업종/분류", "건수"]), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(list(top_categories.items()), columns=["업종/분류", "점포 수"]), use_container_width=True, hide_index=True)
             else:
                 st.info("업종 분포 컬럼을 찾지 못했다.")
         with col_b:
             st.markdown("#### 주요 상권/지역 키워드 TOP 10")
             top_areas = summary.get("top_areas", {})
             if top_areas:
-                st.dataframe(pd.DataFrame(list(top_areas.items()), columns=["상권/지역", "건수"]), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(list(top_areas.items()), columns=["상권/지역", "유동인구"]), use_container_width=True, hide_index=True)
             else:
                 st.info("상권명 또는 주소 컬럼을 찾지 못했다.")
 
